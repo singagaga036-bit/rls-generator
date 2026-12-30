@@ -1,5 +1,22 @@
 // app.js — логика генератора: анимация радара и карточка станции
-const stations = window.STATIONS || [];
+(() => {
+'use strict';
+
+const rawStations = Array.isArray(window.STATIONS) ? window.STATIONS : [];
+const seen = new Set();
+const isText = value => typeof value === 'string' && value.trim().length > 0;
+const stations = rawStations.filter(s => {
+  if (!s || !isText(s.name) || !isText(s.year) || !isText(s.desc)) return false;
+  if (s.nato != null && typeof s.nato !== 'string') return false;
+  if (s.ttx != null && (!Array.isArray(s.ttx) || s.ttx.some(row =>
+    !Array.isArray(row) || row.length !== 2 || !row.every(isText)))) return false;
+  const key = s.name.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return true;
+});
+const rejectedCount = rawStations.length - stations.length;
+if (rejectedCount) console.warn('Некорректных или повторяющихся станций пропущено:', rejectedCount);
 
 let lastIndex = -1;
 let shownCount = 0;
@@ -12,7 +29,11 @@ const NS = 'http://www.w3.org/2000/svg';
 const svg = el('radar');
 const targets = [];
 let nextTrack = 0;
-const DEAD_R = 5.3; // радиус мёртвой воронки (на 1/3 меньше прежнего)
+const DEAD_R = 5.3; // радиус мёртвой воронки
+const MAX_TARGETS = 12;
+const TRAIL_LIMIT = 48;
+const MIN_R = DEAD_R + 2;
+const MAX_R = 44;
 
 function bearingOf(t) {
   return (Math.atan2(t.x - 50, 50 - t.y) * 180 / Math.PI + 360) % 360;
@@ -41,7 +62,7 @@ function addTarget() {
   const num = pad2(((nextTrack - 1) % 50) + 1);
   // цель появляется в любой точке радара, но вне мёртвой воронки
   const ang = Math.random() * Math.PI * 2;
-  const rad = DEAD_R + 2 + Math.random() * 37;
+  const rad = MIN_R + Math.random() * (MAX_R - MIN_R);
   const t = {
     x: 50 + rad * Math.cos(ang),
     y: 50 + rad * Math.sin(ang),
@@ -81,15 +102,18 @@ function addTarget() {
   targets.push(t);
   draw(t);
 
-  while (targets.length > 12) {
+  while (targets.length > MAX_TARGETS) {
     const old = targets.shift();
-    old.g.parentNode.removeChild(old.g);
+    old.g.remove();
   }
+  if (motionPreference.matches) markDetected(t);
+  else startTracking();
   return num;
 }
 
 function step(t) {
   t.trail.push([t.x, t.y]);
+  if (t.trail.length > TRAIL_LIMIT) t.trail.shift();
   t.heading += (Math.random() - 0.5) * 26;
   const r = t.heading * Math.PI / 180;
   t.x += Math.cos(r) * t.speed;
@@ -97,46 +121,98 @@ function step(t) {
   const dx = t.x - 50;
   const dy = t.y - 50;
   const d = Math.sqrt(dx * dx + dy * dy);
-  if (d > 44) {
-    t.heading = Math.atan2(-dy, -dx) * 180 / Math.PI + (Math.random() - 0.5) * 40;
-  } else if (d < DEAD_R + 2) {
-    // не залетать в мёртвую воронку
-    t.heading = Math.atan2(dy, dx) * 180 / Math.PI + (Math.random() - 0.5) * 40;
+  if (d > MAX_R || d < MIN_R) {
+    const outward = d > 0 ? Math.atan2(dy, dx) : r;
+    const boundary = d > MAX_R ? MAX_R : MIN_R;
+    t.x = 50 + boundary * Math.cos(outward);
+    t.y = 50 + boundary * Math.sin(outward);
+    t.heading = outward * 180 / Math.PI + (d > MAX_R ? 180 : 0)
+      + (Math.random() - 0.5) * 40;
   }
   t.bearing = bearingOf(t);
   draw(t);
 }
 
-// ===== Развёртка: белая палка-луч из центра, оборот за 10 секунд (6 об/мин) =====
+// ===== Развёртка: один оборот за 10 секунд (6 об/мин) =====
+// Луч вращает браузер, а логика берёт время из той же анимации.
 const beamEl = document.querySelector('.beam');
 const PERIOD = 10000;
 const COOLDOWN = 8000;
-let lastAngle = 0;
-const t0 = performance.now();
+const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
+const beamAnimation = beamEl.animate(
+  [{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }],
+  { duration: PERIOD, iterations: Infinity, easing: 'linear' }
+);
+let frameId = null;
+let lastSweepTime = null;
+
+function markDetected(t) {
+  if (!t.pending) return;
+  t.pending = false;
+  t.g.classList.remove('pending');
+}
+
+function sweepTime() {
+  return Number(beamAnimation.currentTime) || 0;
+}
+
+function startTracking() {
+  if (frameId !== null || document.hidden || motionPreference.matches || !targets.length) return;
+  lastSweepTime = sweepTime();
+  frameId = requestAnimationFrame(frame);
+}
+
+function stopTracking() {
+  if (frameId !== null) cancelAnimationFrame(frameId);
+  frameId = null;
+  lastSweepTime = null;
+}
 
 function frame(now) {
-  const angle = (((now - t0) % PERIOD) / PERIOD) * 360;
-  beamEl.style.transform = 'rotate(' + angle.toFixed(2) + 'deg)';
-  const delta = (angle - lastAngle + 360) % 360;
-  if (delta > 0 && delta < 90) {
-    for (let i = 0; i < targets.length; i++) {
-      const t = targets[i];
+  frameId = null;
+  if (document.hidden || motionPreference.matches || !targets.length) {
+    lastSweepTime = null;
+    return;
+  }
+
+  const currentTime = sweepTime();
+  const elapsed = currentTime - lastSweepTime;
+  // После длинной паузы не проигрываем пропущенные обороты.
+  if (elapsed > 0 && elapsed < PERIOD) {
+    const lastAngle = (lastSweepTime % PERIOD) / PERIOD * 360;
+    const delta = elapsed / PERIOD * 360;
+    for (const t of targets) {
       if (now < t.coolUntil) continue;
-      const relPrev = (lastAngle - t.bearing + 360) % 360;
-      if (relPrev <= delta) {
-        if (t.pending) {
-          t.pending = false;
-          t.g.classList.remove('pending'); // луч прошёл — цель стала жёлтой
-        }
+      // Угол от предыдущего положения луча до цели по часовой стрелке.
+      const distance = (t.bearing - lastAngle + 360) % 360;
+      if (distance <= delta) {
+        markDetected(t);
         step(t);
         t.coolUntil = now + COOLDOWN;
       }
     }
   }
-  lastAngle = angle;
-  requestAnimationFrame(frame);
+  lastSweepTime = currentTime;
+  frameId = requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+
+function syncAnimation() {
+  if (document.hidden || motionPreference.matches) {
+    stopTracking();
+    beamAnimation.pause();
+    if (motionPreference.matches) {
+      beamAnimation.currentTime = 0;
+      targets.forEach(markDetected);
+    }
+  } else {
+    beamAnimation.play();
+    startTracking();
+  }
+}
+
+document.addEventListener('visibilitychange', syncAnimation);
+motionPreference.addEventListener('change', syncAnimation);
+syncAnimation();
 
 // ===== Табличка тактико-технических характеристик =====
 function renderTtx(s) {
@@ -163,12 +239,9 @@ function renderTtx(s) {
 // ===== Карточка станции =====
 function generate() {
   if (stations.length === 0) return;
-  let i = Math.floor(Math.random() * stations.length);
-  if (stations.length > 1) {
-    while (i === lastIndex) {
-      i = Math.floor(Math.random() * stations.length);
-    }
-  }
+  const avoidLast = stations.length > 1 && lastIndex >= 0;
+  let i = Math.floor(Math.random() * (stations.length - Number(avoidLast)));
+  if (avoidLast && i >= lastIndex) i++;
   lastIndex = i;
   shownCount++;
   const s = stations[i];
@@ -191,8 +264,21 @@ function generate() {
   card.classList.remove('reveal');
   void card.offsetWidth;
   card.classList.add('reveal');
-  el('counter').textContent = 'В базе станций: ' + stations.length + ' · Показано: ' + shownCount + ' · На экране: ' + targets.length + ' / 12';
+  updateCounter();
+}
+
+function updateCounter() {
+  if (!stations.length) {
+    el('genBtn').disabled = true;
+    el('counter').textContent = 'База станций недоступна. Обновите страницу.';
+    return;
+  }
+  let text = 'В базе станций: ' + stations.length;
+  if (shownCount) text += ' · Показано: ' + shownCount + ' · На экране: ' + targets.length + ' / ' + MAX_TARGETS;
+  if (rejectedCount) text += ' · Пропущено: ' + rejectedCount;
+  el('counter').textContent = text;
 }
 
 el('genBtn').addEventListener('click', generate);
-el('counter').textContent = 'В базе станций: ' + stations.length;
+updateCounter();
+})();

@@ -22,18 +22,18 @@
     <span class='az az270'>270</span>
   </div>
   <button id='genBtn'>Обнаружить и выдать</button>
-  <div class='card' id='card' hidden>
+  <div class='card' id='card' aria-live='polite' hidden>
     <i class='corner c1'></i><i class='corner c2'></i><i class='corner c3'></i><i class='corner c4'></i>
     <div class='chips'>
       <span class='chip chip-track' id='trackChip'></span>
       <span class='chip' id='year'></span>
       <span class='chip' id='nato' hidden></span>
     </div>
-    <div class='name' id='name'></div>
+    <h2 class='name' id='name'></h2>
     <div class='desc' id='desc'></div>
     <table class='ttx' id='ttx' hidden></table>
   </div>
-  <div class='counter' id='counter'></div>
+  <div class='counter' id='counter' role='status'></div>
   <script src='data-ground.js'></script>
   <script src='data-heights-sam.js'></script>
   <script src='data-modern.js'></script>
